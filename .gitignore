@@ -1,0 +1,31 @@
+# Large data files - exceed GitHub's 100MB limit
+data/HI-Medium_Trans.csv
+data/LI-Large_Trans.csv
+data/joined_data.csv
+
+# Virtual environment
+venv/
+env/
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# CSV files in data (keep txt pattern file)
+*.csv
+!data/HI-Medium_Patterns.txt
