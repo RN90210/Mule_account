@@ -21,4 +21,4 @@ def visualize_graph(file_path):
 
 
 if __name__ == "__main__":
-    visualize_graph(r"C:\Users\Admin\Desktop\C35 LY\data\joined_data.csv")
+    visualize_graph(r"/Users/samarth/Desktop/AML/Mule_account/data/joined_data.csv")

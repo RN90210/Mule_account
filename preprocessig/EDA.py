@@ -1,6 +1,6 @@
 import pandas as pd
 
-file_path = r'C:\Users\Admin\Desktop\C35 LY\data\joined_data.csv'
+file_path = r'/Users/samarth/Desktop/AML/Mule_account/data/HI-Small_Trans.csv'
 chunk_size = 500000  # Adjust this (500k rows is usually a safe sweet spot)
 
 # 1. Get Column Names and Initial Info quickly
@@ -13,7 +13,7 @@ total_rows = 0
 null_counts = pd.Series(0, index=columns)
 value_counts_dict = {col: pd.Series(dtype='int64') for col in columns}
 
-print("\n--- Processing 15GB File in Chunks ---")
+print("\n--- Processing File in Chunks ---")
 
 # 2. Start the Loop
 # Using chunksize returns an 'iterator' instead of a full DataFrame

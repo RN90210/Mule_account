@@ -2,10 +2,9 @@ import pandas as pd
 import torch
 import numpy as np
 from torch_geometric.data import HeteroData
-from sklearn.preprocessing import LabelEncoder
+from sklearn.preprocessing import LabelEncoder, StandardScaler
 
-
-def create_graph(file_path, sample_size=500000):
+def create_graph(file_path, sample_size=None):
     # ---------------- LOAD ----------------
     df = pd.read_csv(file_path, nrows=sample_size)
 
@@ -34,13 +33,19 @@ def create_graph(file_path, sample_size=500000):
         "Account.1": "count"
     })
 
-    # Flatten column names
     acc_df.columns = ["total_sent", "avg_sent", "num_tx"]
 
-    # Reindex to match acc_map
+    recv_df = df.groupby("Account.1").agg({
+        "Amount Received": ["sum", "mean"],
+    }).copy()
+    recv_df.columns = ["total_recv", "avg_recv"]
+    recv_df.index.name = "Account"
+    acc_df = acc_df.join(recv_df, how="left").fillna(0)
+
     acc_df = acc_df.reindex(account_nodes, fill_value=0)
 
-    data["account"].x = torch.from_numpy(acc_df.values).float()
+    acc_values = StandardScaler().fit_transform(acc_df.values)
+    data["account"].x = torch.from_numpy(acc_values).float()
 
     # -------- BANK NODE FEATURES --------
     bank_df = df.groupby("From Bank").agg({
@@ -50,13 +55,15 @@ def create_graph(file_path, sample_size=500000):
     bank_df.columns = ["total_volume"]
     bank_df = bank_df.reindex(bank_nodes, fill_value=0)
 
-    data["bank"].x = torch.from_numpy(bank_df.values).float()
+    bank_values = StandardScaler().fit_transform(bank_df.values)
+    data["bank"].x = torch.from_numpy(bank_values).float()
 
     # -------- ENTITY NODE FEATURES --------
     entity_df = df.groupby("Entity ID").size().rename("count")
     entity_df = entity_df.reindex(entity_nodes, fill_value=0)
 
-    data["entity"].x = torch.from_numpy(entity_df.values).float().unsqueeze(1)
+    entity_values = StandardScaler().fit_transform(entity_df.values.reshape(-1,1))
+    data["entity"].x = torch.from_numpy(entity_values).float()
 
     # ---------------- EDGES ----------------
 
@@ -87,17 +94,17 @@ def create_graph(file_path, sample_size=500000):
     # ---------------- LABELS ----------------
     labels = np.zeros(len(account_nodes))
 
-    laundering_accounts = df[df["Is Laundering"] == 1]["Account"].unique()
-
-    for acc in laundering_accounts:
+    laundering_src = df[df["Is Laundering"] == 1]["Account"].unique()
+    laundering_dst = df[df["Is Laundering"] == 1]["Account.1"].unique()
+    for acc in np.concatenate([laundering_src, laundering_dst]):
         if acc in acc_map:
             labels[acc_map[acc]] = 1
 
     data["account"].y = torch.from_numpy(labels).long()
 
-    return data
+    return data, acc_map
 
 
 if __name__ == "__main__":
-    graph = create_graph("C:/Users/Admin/Desktop/C35 LY/data/joined_data.csv")
+    graph, _ = create_graph("/Users/samarth/Desktop/AML/Mule_account/data/joined_data.csv")
     print(graph)

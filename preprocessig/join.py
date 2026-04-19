@@ -5,8 +5,8 @@ import pandas as pd
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
-ACCOUNTS_FILE = DATA_DIR / "HI-Medium_accounts.csv"
-TRANSACTIONS_FILE = DATA_DIR / "HI-Medium_Trans.csv"
+ACCOUNTS_FILE = DATA_DIR / "HI-Small_accounts.csv"
+TRANSACTIONS_FILE = DATA_DIR / "HI-Small_Trans.csv"
 
 
 def resolve_transaction_account_column(frame: pd.DataFrame) -> str:
