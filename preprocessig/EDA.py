@@ -1,6 +1,6 @@
 import pandas as pd
 
-file_path = r'/Users/samarth/Desktop/AML/Mule_account/data/HI-Small_Trans.csv'
+file_path = r'/Users/samarth/Desktop/AML/Mule_account/data/joined_data.csv'
 chunk_size = 500000  # Adjust this (500k rows is usually a safe sweet spot)
 
 # 1. Get Column Names and Initial Info quickly

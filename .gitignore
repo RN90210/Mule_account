@@ -29,3 +29,8 @@ Thumbs.db
 # CSV files in data (keep txt pattern file)
 *.csv
 !data/HI-Medium_Patterns.txt
+venv/
+__pycache__/
+*.pt
+*.parquet
+*.csv

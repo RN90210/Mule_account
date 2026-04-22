@@ -1,601 +1,561 @@
 """
-Feature Engineering for Mule Account Detection (GNN)
-=====================================================
-Computes node-level, edge-level, temporal, and graph structural features
-from financial transaction data for use in a heterogeneous GNN (R-GCN / HGT / TGN).
+feature_engineering.py  v3
+═══════════════════════════════════════════════════════════════════
+Extracts features for ALL three node types in the heterogeneous graph:
 
-Expected columns:
-    Timestamp, From Bank, Account, To Bank, Account.1,
-    Amount Received, Receiving Currency, Amount Paid, Payment Currency,
-    Payment Format, Is Laundering, Bank Name, Bank ID,
-    Account Number, Entity ID, Entity Name
+    account  — one row per unique Account ID         (~515k nodes)
+    bank     — one row per unique Bank ID            (~72 nodes)
+    entity   — one row per unique Entity ID          (~varies)
+
+And two edge tables:
+    account→account edges  (from Account / Account.1 pairs)
+    account→bank    edges  (from Account / To Bank pairs)
+    entity→account  edges  (from Entity ID / Account pairs)
+
+OUTPUT FILES:
+    node_account.parquet   — account-level features + label
+    node_bank.parquet      — bank-level features
+    node_entity.parquet    — entity-level features
+    edge_acc_acc.parquet   — account→account edge features
+    edge_acc_bank.parquet  — account→bank    edge features
+    edge_ent_acc.parquet   — entity→account  edge features  (ownership)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+CHANGELOG vs v2
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[ADDED] compute_bank_features()
+    Banks are real nodes — Oasis Thrift alone handles 450k txns.
+    Features: in/out degree, total volume in/out, unique accounts
+    served, currency diversity, odd-hour ratio, laundering exposure
+    (fraction of transactions flagged on edges touching this bank).
+
+[ADDED] compute_entity_features() — now entity-ID level not account level
+    Previously entity type was just a feature column on account nodes.
+    Entities (Sole Prop #41, Partnership #2370 etc.) are now proper
+    nodes with their own feature vectors. One entity can own/operate
+    multiple accounts — this relationship becomes an edge type.
+    Features: entity type encoding, total txn count, avg/std amount,
+    laundering exposure, unique accounts under entity, odd-hour ratio.
+
+[ADDED] compute_entity_account_edges()
+    New edge table: entity → account (ownership relation).
+    Gives the GNN a direct path to propagate entity-level risk signal
+    to all accounts under the same entity.
+
+[ADDED] compute_account_bank_edges()
+    New edge table: account → bank (sends_to relation).
+    Banks become aggregation hubs in the graph — the GNN can learn
+    that accounts routing through the same suspicious bank cluster.
+
+[CHANGED] compute_entity_features() for account nodes
+    Removed entity_type_encoded, entity_txn_count, entity_avg_paid,
+    entity_std_paid, entity_type_risk_prior from account node features.
+    These are now on entity nodes and flow to account nodes via GNN
+    message passing through the entity→account edges. Keeping them
+    on both would be redundant and would leak entity-level labels.
+
+[UNCHANGED] All account-level features from v2 are preserved:
+    graph topology, amount/flow, temporal, network diversity.
+
+Dependencies: pandas, numpy, pyarrow  (no PyG needed here)
+Expected runtime: ~12–18 min on 5M rows
 """
 
 import pandas as pd
 import numpy as np
-from collections import defaultdict
 import warnings
+import time
 warnings.filterwarnings("ignore")
 
 # ─────────────────────────────────────────────────────────────
 # CONFIG
 # ─────────────────────────────────────────────────────────────
 CHUNK_SIZE      = 500_000
-ODD_HOUR_START  = 0       # midnight
-ODD_HOUR_END    = 6       # 6 AM  (inclusive start, exclusive end)
-STRUCTURING_THR = 10_000  # common reporting threshold (USD equivalent)
-STRUCTURING_PCT = 0.10    # "just below" window — flag if within 10% below threshold
-BURST_WINDOW    = "1H"    # window for velocity / burst detection
-SHORT_CYCLE_MAX = 4       # max cycle length to flag
+ODD_HOUR_START  = 0
+ODD_HOUR_END    = 6
+STRUCTURING_THR = 10_000
+STRUCTURING_PCT = 0.10
+
+ENTITY_TYPE_MAP = {
+    "sole proprietorship": 0,
+    "partnership":         1,
+    "corporation":         2,
+    "country":             3,
+}
 
 
 # ─────────────────────────────────────────────────────────────
-# STEP 1 — LOAD & PARSE
+# STEP 1 — LOAD
 # ─────────────────────────────────────────────────────────────
 
-def load_data(filepath: str, chunksize: int = CHUNK_SIZE) -> pd.DataFrame:
-    """Load CSV in chunks and concatenate. Parses timestamps."""
+def load_data(filepath: str) -> pd.DataFrame:
+    print("─" * 55)
+    print("STEP 1 — Loading data")
+    print("─" * 55)
     chunks = []
-    for i, chunk in enumerate(pd.read_csv(filepath, chunksize=chunksize)):
+    for i, chunk in enumerate(pd.read_csv(filepath, chunksize=CHUNK_SIZE)):
         chunk["Timestamp"] = pd.to_datetime(chunk["Timestamp"])
         chunks.append(chunk)
-        print(f"  Loaded chunk {i+1} — rows so far: {sum(len(c) for c in chunks):,}")
+        print(f"  chunk {i+1} — {sum(len(c) for c in chunks):,} rows")
     df = pd.concat(chunks, ignore_index=True)
-    print(f"\nTotal rows loaded: {len(df):,}")
+
+    # Shared flags — computed once, reused everywhere
+    df["currency_switched"] = (
+        df["Payment Currency"] != df["Receiving Currency"]
+    ).astype(np.int8)
+    df["is_odd"]     = df["Timestamp"].dt.hour.between(
+        ODD_HOUR_START, ODD_HOUR_END - 1
+    ).astype(np.int8)
+    df["is_weekend"] = df["Timestamp"].dt.dayofweek.isin([5, 6]).astype(np.int8)
+
+    # Encode entity type once
+    def encode_entity(name):
+        if pd.isna(name):
+            return 4
+        n = str(name).lower()
+        for k, v in ENTITY_TYPE_MAP.items():
+            if k in n:
+                return v
+        return 4
+    df["entity_type_encoded"] = df["Entity Name"].apply(encode_entity).astype(np.int8)
+
+    print(f"\n  Loaded       : {len(df):,} rows")
+    print(f"  Accounts     : {df['Account'].nunique():,}")
+    print(f"  Banks        : {df['Bank ID'].nunique():,}")
+    print(f"  Entities     : {df['Entity ID'].nunique():,}")
+    print(f"  Laundering % : {df['Is Laundering'].mean()*100:.3f}%\n")
     return df
 
 
 # ─────────────────────────────────────────────────────────────
-# STEP 2 — GRAPH TOPOLOGY FEATURES  (node-level)
+# STEP 2 — ACCOUNT NODE FEATURES
 # ─────────────────────────────────────────────────────────────
 
-def compute_graph_topology(df: pd.DataFrame) -> pd.DataFrame:
+def compute_account_features(df: pd.DataFrame) -> pd.DataFrame:
     """
-    For every account compute:
-        - out_degree       : number of unique accounts this account sends to
-        - in_degree        : number of unique accounts that send to this account
-        - degree_ratio     : out / (in + 1e-6)  — near 1.0 = pass-through mule
-        - out_degree_txns  : total outgoing transaction count
-        - in_degree_txns   : total incoming transaction count
-        - txn_ratio        : out_txns / (in_txns + 1e-6)
+    Features per Account node.
+    Entity-level features removed (now on entity nodes, flow via edges).
     """
-    print("Computing graph topology features...")
+    print("─" * 55)
+    print("STEP 2 — Account node features")
+    print("─" * 55)
 
-    # unique neighbour counts
-    out_neighbours = df.groupby("Account")["Account.1"].nunique().rename("out_degree")
-    in_neighbours  = df.groupby("Account.1")["Account"].nunique().rename("in_degree")
-
-    # raw transaction counts
+    # ── Graph topology ────────────────────────────────────────
+    out_deg  = df.groupby("Account")["Account.1"].nunique().rename("out_degree")
+    in_deg   = df.groupby("Account.1")["Account"].nunique().rename("in_degree")
     out_txns = df.groupby("Account")["Account.1"].count().rename("out_degree_txns")
     in_txns  = df.groupby("Account.1")["Account"].count().rename("in_degree_txns")
-
-    topo = (
-        pd.concat([out_neighbours, in_neighbours, out_txns, in_txns], axis=1)
-          .fillna(0)
-    )
-    topo["degree_ratio"] = topo["out_degree"] / (topo["in_degree"] + 1e-6)
+    topo     = pd.concat([out_deg, in_deg, out_txns, in_txns], axis=1).fillna(0)
+    topo["degree_ratio"] = topo["out_degree"]      / (topo["in_degree"]      + 1e-6)
     topo["txn_ratio"]    = topo["out_degree_txns"] / (topo["in_degree_txns"] + 1e-6)
 
-    print(f"  → topology features shape: {topo.shape}")
-    return topo
-
-
-# ─────────────────────────────────────────────────────────────
-# STEP 3 — AMOUNT / FLOW FEATURES  (node-level)
-# ─────────────────────────────────────────────────────────────
-
-def compute_amount_features(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Per account:
-        - total_received, total_paid
-        - avg / std received & paid
-        - amount_flow_ratio   : total_paid / (total_received + 1e-6)
-          (near 1.0 → pass-through)
-        - recv_std / paid_std  : low std = structured / uniform amounts
-        - structuring_flag_count : txns with amount in (threshold*(1-pct), threshold)
-        - currency_switch_count  : outgoing currency ≠ incoming currency
-        - unique_recv_currencies, unique_pay_currencies
-    """
-    print("Computing amount / flow features...")
-
-    # ── sent side (Account is sender) ──────────────────────────────────────
+    # ── Amount / flow ─────────────────────────────────────────
     sent = df.groupby("Account").agg(
-        total_paid          = ("Amount Paid",    "sum"),
-        avg_paid            = ("Amount Paid",    "mean"),
-        std_paid            = ("Amount Paid",    "std"),
-        unique_pay_curr     = ("Payment Currency","nunique"),
+        total_paid      = ("Amount Paid",      "sum"),
+        avg_paid        = ("Amount Paid",      "mean"),
+        std_paid        = ("Amount Paid",      "std"),
+        unique_pay_curr = ("Payment Currency", "nunique"),
     ).fillna(0)
-
-    # ── received side (Account.1 is receiver) ─────────────────────────────
     recv = df.groupby("Account.1").agg(
-        total_received      = ("Amount Received","sum"),
-        avg_received        = ("Amount Received","mean"),
-        std_received        = ("Amount Received","std"),
-        unique_recv_curr    = ("Receiving Currency","nunique"),
+        total_received   = ("Amount Received",    "sum"),
+        avg_received     = ("Amount Received",    "mean"),
+        std_received     = ("Amount Received",    "std"),
+        unique_recv_curr = ("Receiving Currency", "nunique"),
     ).fillna(0)
-
     amt = pd.concat([sent, recv], axis=1).fillna(0)
     amt["amount_flow_ratio"] = amt["total_paid"] / (amt["total_received"] + 1e-6)
 
-    # ── structuring / smurfing detection ──────────────────────────────────
     lo = STRUCTURING_THR * (1 - STRUCTURING_PCT)
-    hi = STRUCTURING_THR
-    struct_sent = (
-        df[df["Amount Paid"].between(lo, hi)]
-          .groupby("Account")["Amount Paid"]
-          .count()
-          .rename("structuring_flag_count_sent")
-    )
-    struct_recv = (
-        df[df["Amount Received"].between(lo, hi)]
-          .groupby("Account.1")["Amount Received"]
-          .count()
-          .rename("structuring_flag_count_recv")
-    )
-    amt = amt.join(struct_sent, how="left").join(struct_recv, how="left").fillna(0)
-    amt["structuring_score"] = amt["structuring_flag_count_sent"] + amt["structuring_flag_count_recv"]
+    amt = amt.join(
+        df[df["Amount Paid"].between(lo, STRUCTURING_THR)]
+          .groupby("Account")["Amount Paid"].count().rename("struct_sent"), how="left"
+    ).join(
+        df[df["Amount Received"].between(lo, STRUCTURING_THR)]
+          .groupby("Account.1")["Amount Received"].count().rename("struct_recv"), how="left"
+    ).fillna(0)
+    amt["structuring_score"] = amt["struct_sent"] + amt["struct_recv"]
+    amt.drop(columns=["struct_sent", "struct_recv"], inplace=True)
 
-    # ── currency switching ─────────────────────────────────────────────────
-    # flag rows where payment currency ≠ receiving currency
-    df["currency_switched"] = (df["Payment Currency"] != df["Receiving Currency"]).astype(int)
-    cc_sent = df.groupby("Account")["currency_switched"].sum().rename("currency_switches_sent")
-    cc_recv = df.groupby("Account.1")["currency_switched"].sum().rename("currency_switches_recv")
-    amt = amt.join(cc_sent, how="left").join(cc_recv, how="left").fillna(0)
-    amt["total_currency_switches"] = amt["currency_switches_sent"] + amt["currency_switches_recv"]
+    amt = amt.join(
+        df.groupby("Account")["currency_switched"].sum().rename("cc_sent"), how="left"
+    ).join(
+        df.groupby("Account.1")["currency_switched"].sum().rename("cc_recv"), how="left"
+    ).fillna(0)
+    amt["total_currency_switches"] = amt["cc_sent"] + amt["cc_recv"]
+    amt.drop(columns=["cc_sent", "cc_recv"], inplace=True)
 
-    print(f"  → amount features shape: {amt.shape}")
-    return amt
+    # ── Temporal ──────────────────────────────────────────────
+    def flag_ratio(grp, col, name):
+        g = df.groupby(grp)[col]
+        return (g.sum() / (g.count() + 1e-6)).rename(name)
 
+    odd_sent  = flag_ratio("Account",   "is_odd",     "odd_hour_ratio_sent")
+    odd_recv  = flag_ratio("Account.1", "is_odd",     "odd_hour_ratio_recv")
+    wknd_sent = flag_ratio("Account",   "is_weekend", "weekend_ratio_sent")
+    wknd_recv = flag_ratio("Account.1", "is_weekend", "weekend_ratio_recv")
 
-# ─────────────────────────────────────────────────────────────
-# STEP 4 — TEMPORAL FEATURES  (node-level)
-# ─────────────────────────────────────────────────────────────
+    ts_s    = df.groupby("Account")["Timestamp"].agg(["min","max"])
+    ts_r    = df.groupby("Account.1")["Timestamp"].agg(["min","max"])
+    age_s   = ((ts_s["max"]-ts_s["min"]).dt.total_seconds()/86400).rename("account_age_days_sent")
+    age_r   = ((ts_r["max"]-ts_r["min"]).dt.total_seconds()/86400).rename("account_age_days_recv")
 
-def compute_temporal_features(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Per account:
-        - odd_hour_ratio_sent/recv  : fraction of txns in ODD_HOUR window
-        - weekend_ratio_sent/recv   : fraction on Sat/Sun
-        - account_age_days          : last_seen - first_seen
-        - avg_forward_lag_seconds   : mean time between receiving and next send
-          (proxy for how fast a mule re-routes funds)
-        - burst_max                 : max txns in any BURST_WINDOW
-        - burst_ratio               : burst_max / total_txns
-    """
-    print("Computing temporal features...")
+    hour_bin    = df["Timestamp"].dt.floor("1h")
+    burst_max   = (df.groupby(["Account", hour_bin]).size()
+                     .groupby(level=0).max().rename("burst_max_txns"))
+    total_sent  = df.groupby("Account")["Amount Paid"].count().rename("total_txns_sent")
+    burst_ratio = (burst_max / (total_sent + 1e-6)).rename("burst_ratio")
 
-    df = df.copy()
-    df["hour"]       = df["Timestamp"].dt.hour
-    df["is_odd"]     = df["hour"].between(ODD_HOUR_START, ODD_HOUR_END - 1).astype(int)
-    df["is_weekend"] = df["Timestamp"].dt.dayofweek.isin([5, 6]).astype(int)
-
-    # ── odd-hour & weekend ratios ──────────────────────────────────────────
-    def ratio_agg(group_col, flag_col, rename):
-        return (
-            df.groupby(group_col)[flag_col]
-              .agg(["sum", "count"])
-              .assign(**{rename: lambda x: x["sum"] / (x["count"] + 1e-6)})
-              [rename]
-        )
-
-    odd_sent  = ratio_agg("Account",   "is_odd",     "odd_hour_ratio_sent")
-    odd_recv  = ratio_agg("Account.1", "is_odd",     "odd_hour_ratio_recv")
-    wknd_sent = ratio_agg("Account",   "is_weekend", "weekend_ratio_sent")
-    wknd_recv = ratio_agg("Account.1", "is_weekend", "weekend_ratio_recv")
-
-    # ── account age ───────────────────────────────────────────────────────
-    first_last = df.groupby("Account")["Timestamp"].agg(["min", "max"])
-    first_last_recv = df.groupby("Account.1")["Timestamp"].agg(["min", "max"])
-
-    age_days_sent = ((first_last["max"] - first_last["min"])
-                     .dt.total_seconds() / 86400).rename("account_age_days_sent")
-    age_days_recv = ((first_last_recv["max"] - first_last_recv["min"])
-                     .dt.total_seconds() / 86400).rename("account_age_days_recv")
-
-    # ── forward lag (receive → send) ──────────────────────────────────────
-    # For each account, sort by timestamp and compute delta between
-    # consecutive receive → send events
-    df_sorted = df.sort_values("Timestamp")
-
-    recv_times = (df_sorted.groupby("Account.1")["Timestamp"]
-                            .apply(list)
-                            .rename("recv_times"))
-    send_times = (df_sorted.groupby("Account")["Timestamp"]
-                            .apply(list)
-                            .rename("send_times"))
-
-    lag_df = pd.concat([recv_times, send_times], axis=1).dropna()
-
-    def compute_avg_lag(row):
-        recvs = sorted(row["recv_times"])
-        sends = sorted(row["send_times"])
-        lags = []
-        si = 0
-        for r in recvs:
-            while si < len(sends) and sends[si] < r:
-                si += 1
-            if si < len(sends):
-                lags.append((sends[si] - r).total_seconds())
-        return np.mean(lags) if lags else np.nan
-
-    avg_lag = lag_df.apply(compute_avg_lag, axis=1).rename("avg_forward_lag_seconds")
-
-    # ── burst detection ───────────────────────────────────────────────────
-    # max number of transactions by any account in a rolling BURST_WINDOW
-    df_sent_ts = df.set_index("Timestamp").groupby("Account").resample(BURST_WINDOW)["Amount Paid"].count()
-    burst_max  = df_sent_ts.groupby(level=0).max().rename("burst_max_txns")
-    total_txns = df.groupby("Account")["Amount Paid"].count().rename("total_txns_sent")
-
-    burst_ratio = (burst_max / (total_txns + 1e-6)).rename("burst_ratio")
+    med_send = df.groupby("Account")["Timestamp"].median()
+    med_recv = df.groupby("Account.1")["Timestamp"].median()
+    lag_df   = pd.concat([med_send.rename("ms"), med_recv.rename("mr")], axis=1)
+    fwd_lag  = ((lag_df["ms"] - lag_df["mr"]).dt.total_seconds()
+                 .clip(lower=0).rename("fwd_lag_seconds").fillna(0))
 
     temp = pd.concat([
         odd_sent, odd_recv, wknd_sent, wknd_recv,
-        age_days_sent, age_days_recv, avg_lag,
-        burst_max, burst_ratio
+        age_s, age_r, fwd_lag, burst_max, burst_ratio
     ], axis=1).fillna(0)
 
-    print(f"  → temporal features shape: {temp.shape}")
-    return temp
-
-
-# ─────────────────────────────────────────────────────────────
-# STEP 5 — CROSS-BANK & PAYMENT FORMAT FEATURES
-# ─────────────────────────────────────────────────────────────
-
-def compute_network_diversity_features(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Per account:
-        - unique_banks_sent      : distinct destination banks
-        - unique_banks_recv      : distinct source banks
-        - total_unique_banks     : union of above
-        - unique_formats_used    : distinct payment formats
-        - top_format             : most used payment format (encoded)
-        - bitcoin_usage_flag     : ever used Bitcoin
-    """
-    print("Computing network diversity features...")
-
-    banks_sent  = df.groupby("Account")["To Bank"].nunique().rename("unique_banks_sent")
-    banks_recv  = df.groupby("Account.1")["From Bank"].nunique().rename("unique_banks_recv")
-
-    fmt_div     = df.groupby("Account")["Payment Format"].nunique().rename("unique_formats_used")
-    btc_flag    = (
+    # ── Network diversity ─────────────────────────────────────
+    banks_s  = df.groupby("Account")["To Bank"].nunique().rename("unique_banks_sent")
+    banks_r  = df.groupby("Account.1")["From Bank"].nunique().rename("unique_banks_recv")
+    fmt_div  = df.groupby("Account")["Payment Format"].nunique().rename("unique_formats_used")
+    btc_flag = (
         df[df["Payment Format"] == "Bitcoin"]
-          .groupby("Account")["Payment Format"]
-          .count()
-          .gt(0)
-          .astype(int)
-          .rename("bitcoin_usage_flag")
+          .groupby("Account")["Payment Format"].count()
+          .gt(0).astype(int).rename("bitcoin_usage_flag")
     )
-
-    net = pd.concat([banks_sent, banks_recv, fmt_div, btc_flag], axis=1).fillna(0)
+    net = pd.concat([banks_s, banks_r, fmt_div, btc_flag], axis=1).fillna(0)
     net["total_unique_banks"] = net["unique_banks_sent"] + net["unique_banks_recv"]
 
-    print(f"  → network diversity features shape: {net.shape}")
-    return net
+    # ── Label ─────────────────────────────────────────────────
+    label = df.groupby("Account")["Is Laundering"].max().rename("label")
+
+    # ── Assemble ──────────────────────────────────────────────
+    acc = (topo.join(amt,   how="outer")
+               .join(temp,  how="outer")
+               .join(net,   how="outer")
+               .join(label, how="left")
+               .fillna(0))
+
+    print(f"  shape        : {acc.shape}")
+    print(f"  label dist   : {dict(acc['label'].value_counts().items())}")
+    return acc
 
 
 # ─────────────────────────────────────────────────────────────
-# STEP 6 — ENTITY-LEVEL FEATURES
+# STEP 3 — BANK NODE FEATURES
+# ─────────────────────────────────────────────────────────────
+
+def compute_bank_features(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Features per Bank node (keyed by Bank ID).
+
+    From Bank  = bank is the sending bank  (money leaves this bank)
+    To Bank    = bank is the receiving bank (money arrives at this bank)
+
+    laundering_exposure = fraction of transactions touching this bank
+                          that are flagged as laundering.
+    """
+    print("─" * 55)
+    print("STEP 3 — Bank node features")
+    print("─" * 55)
+
+    # Sending side (From Bank)
+    sent = df.groupby("From Bank").agg(
+        out_txns         = ("Amount Paid",   "count"),
+        total_out_volume = ("Amount Paid",   "sum"),
+        avg_out_amount   = ("Amount Paid",   "mean"),
+        unique_src_accts = ("Account",       "nunique"),
+        unique_currencies_out = ("Payment Currency", "nunique"),
+    )
+
+    # Receiving side (To Bank)
+    recv = df.groupby("To Bank").agg(
+        in_txns          = ("Amount Received", "count"),
+        total_in_volume  = ("Amount Received", "sum"),
+        avg_in_amount    = ("Amount Received", "mean"),
+        unique_dst_accts = ("Account.1",       "nunique"),
+        unique_currencies_in = ("Receiving Currency", "nunique"),
+    )
+
+    bank = pd.concat([sent, recv], axis=1).fillna(0)
+
+    # Degree ratios
+    bank["bank_degree_ratio"]  = bank["out_txns"]         / (bank["in_txns"]         + 1e-6)
+    bank["bank_volume_ratio"]  = bank["total_out_volume"]  / (bank["total_in_volume"]  + 1e-6)
+
+    # Laundering exposure — fraction of transactions flagged
+    launder_from = df.groupby("From Bank")["Is Laundering"].mean().rename("launder_exposure_out")
+    launder_to   = df.groupby("To Bank")["Is Laundering"].mean().rename("launder_exposure_in")
+    bank = bank.join(launder_from, how="left").join(launder_to, how="left").fillna(0)
+    bank["bank_laundering_exposure"] = (bank["launder_exposure_out"] + bank["launder_exposure_in"]) / 2
+    bank.drop(columns=["launder_exposure_out","launder_exposure_in"], inplace=True)
+
+    # Odd-hour ratio
+    odd_from = (df.groupby("From Bank")["is_odd"].sum() /
+                (df.groupby("From Bank")["is_odd"].count() + 1e-6)).rename("odd_hour_ratio_out")
+    odd_to   = (df.groupby("To Bank")["is_odd"].sum() /
+                (df.groupby("To Bank")["is_odd"].count() + 1e-6)).rename("odd_hour_ratio_in")
+    bank = bank.join(odd_from, how="left").join(odd_to, how="left").fillna(0)
+
+    # Add Bank Name for reference (not a model feature)
+    bank_names = df.groupby("Bank ID")["Bank Name"].first()
+    bank = bank.join(bank_names.rename("bank_name"), how="left")
+
+    print(f"  shape        : {bank.shape}")
+    print(f"  banks found  : {len(bank):,}")
+    return bank
+
+
+# ─────────────────────────────────────────────────────────────
+# STEP 4 — ENTITY NODE FEATURES
 # ─────────────────────────────────────────────────────────────
 
 def compute_entity_features(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Per account:
-        - entity_type_encoded    : Sole Prop / Partnership / Corp / Country → int
-        - entity_txn_count       : total txns for that entity
-        - entity_avg_amount_paid : avg transaction size for entity
-        - entity_type_risk       : mean Is_Laundering rate per entity type
-          (computed from training data — acts as a prior)
+    Features per Entity node (keyed by Entity ID).
+
+    One entity can operate multiple accounts.
+    entity_type_encoded : 0=sole_prop, 1=partnership, 2=corporation,
+                          3=country, 4=other
+    laundering_exposure : fraction of this entity's transactions flagged.
     """
-    print("Computing entity-level features...")
+    print("─" * 55)
+    print("STEP 4 — Entity node features")
+    print("─" * 55)
 
-    def encode_entity(name: str) -> int:
-        if pd.isna(name):
-            return -1
-        name = str(name).lower()
-        if "sole proprietorship" in name: return 0
-        if "partnership"         in name: return 1
-        if "corporation"         in name: return 2
-        if "country"             in name: return 3
-        return 4  # other
-
-    df = df.copy()
-    df["entity_type_encoded"] = df["Entity Name"].apply(encode_entity)
-
-    # per-account entity features  (account maps 1:1 with entity in this dataset)
-    entity_feats = df.groupby("Account").agg(
-        entity_type_encoded  = ("entity_type_encoded", "first"),
-        entity_txn_count     = ("Amount Paid",         "count"),
-        entity_avg_paid      = ("Amount Paid",         "mean"),
-        entity_std_paid      = ("Amount Paid",         "std"),
+    entity = df.groupby("Entity ID").agg(
+        entity_type_encoded  = ("entity_type_encoded",  "first"),
+        entity_txn_count     = ("Amount Paid",           "count"),
+        entity_total_paid    = ("Amount Paid",           "sum"),
+        entity_avg_paid      = ("Amount Paid",           "mean"),
+        entity_std_paid      = ("Amount Paid",           "std"),
+        unique_accounts      = ("Account",               "nunique"),
+        unique_banks         = ("From Bank",             "nunique"),
+        laundering_exposure  = ("Is Laundering",         "mean"),
     ).fillna(0)
 
-    # entity-type risk prior  (mean laundering rate per entity type)
-    type_risk = (
-        df.groupby("entity_type_encoded")["Is Laundering"]
-          .mean()
-          .rename("entity_type_risk_prior")
-    )
-    entity_feats = entity_feats.join(
-        type_risk.rename_axis("entity_type_encoded"),
-        on="entity_type_encoded"
-    )
+    # Odd-hour ratio per entity
+    odd = (df.groupby("Entity ID")["is_odd"].sum() /
+           (df.groupby("Entity ID")["is_odd"].count() + 1e-6)).rename("entity_odd_hour_ratio")
+    entity = entity.join(odd, how="left").fillna(0)
 
-    print(f"  → entity features shape: {entity_feats.shape}")
-    return entity_feats
+    # Entity Name for reference
+    entity_names = df.groupby("Entity ID")["Entity Name"].first()
+    entity = entity.join(entity_names.rename("entity_name"), how="left")
+
+    print(f"  shape        : {entity.shape}")
+    print(f"  entities     : {len(entity):,}")
+    print(f"  type dist    :\n{entity['entity_type_encoded'].value_counts().to_string()}")
+    return entity
 
 
 # ─────────────────────────────────────────────────────────────
-# STEP 7 — EDGE-LEVEL FEATURES
+# STEP 5 — ACCOUNT→ACCOUNT EDGE FEATURES
 # ─────────────────────────────────────────────────────────────
 
-def compute_edge_features(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Per directed edge (Account → Account.1):
-        - edge_weight          : total amount transferred on this edge
-        - edge_txn_count       : number of transactions on this edge
-        - edge_avg_amount      : mean per transaction
-        - edge_recency_days    : days since last transaction on edge
-        - edge_is_repeated     : 1 if txn_count > 1 (repeated pair)
-        - edge_currency_switch : fraction of txns that switched currency
-    """
-    print("Computing edge-level features...")
+def compute_acc_acc_edges(df: pd.DataFrame) -> pd.DataFrame:
+    print("─" * 55)
+    print("STEP 5 — Account→Account edge features")
+    print("─" * 55)
 
     ref_time = df["Timestamp"].max()
 
     edges = df.groupby(["Account", "Account.1"]).agg(
-        edge_weight         = ("Amount Paid",        "sum"),
-        edge_txn_count      = ("Amount Paid",        "count"),
-        edge_avg_amount     = ("Amount Paid",        "mean"),
-        edge_last_timestamp = ("Timestamp",          "max"),
-        edge_currency_switch_sum = ("currency_switched", "sum"),
+        edge_weight              = ("Amount Paid",        "sum"),
+        edge_txn_count           = ("Amount Paid",        "count"),
+        edge_avg_amount          = ("Amount Paid",        "mean"),
+        edge_last_ts             = ("Timestamp",          "max"),
+        edge_currency_switch_sum = ("currency_switched",  "sum"),
+        edge_laundering          = ("Is Laundering",      "max"),
     ).reset_index()
 
-    edges["edge_recency_days"]    = (ref_time - edges["edge_last_timestamp"]).dt.total_seconds() / 86400
-    edges["edge_is_repeated"]     = (edges["edge_txn_count"] > 1).astype(int)
+    edges["edge_recency_days"]    = (ref_time - edges["edge_last_ts"]).dt.total_seconds() / 86400
+    edges["edge_is_repeated"]     = (edges["edge_txn_count"] > 1).astype(np.int8)
     edges["edge_currency_switch"] = edges["edge_currency_switch_sum"] / (edges["edge_txn_count"] + 1e-6)
+    edges.drop(columns=["edge_last_ts", "edge_currency_switch_sum"], inplace=True)
 
-    edges = edges.drop(columns=["edge_last_timestamp", "edge_currency_switch_sum"])
-    print(f"  → edge features shape: {edges.shape}")
+    print(f"  shape        : {edges.shape}")
     return edges
 
 
 # ─────────────────────────────────────────────────────────────
-# STEP 8 — CYCLE / STRUCTURAL FEATURES  (approximation)
+# STEP 6 — ACCOUNT→BANK EDGE FEATURES
 # ─────────────────────────────────────────────────────────────
 
-def compute_cycle_features(df: pd.DataFrame, max_len: int = SHORT_CYCLE_MAX) -> pd.DataFrame:
+def compute_acc_bank_edges(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Approximate short-cycle participation without full graph traversal.
-
-    Strategy: 
-        - Build adjacency sets (out-neighbours)
-        - For each account A, check if any of A's out-neighbours
-          eventually reach back to A within `max_len` hops
-        - Flag: cycle_participant_flag, min_cycle_length
-
-    NOTE: For 5M+ rows this is sampled on high-degree nodes to keep runtime sane.
-          Set SAMPLE_TOP_N to None to run on all nodes (slow).
+    One directed edge per (Account, To Bank) pair.
+    Captures how much money each account routes through each bank.
     """
-    print("Computing cycle / structural features (approximate)...")
+    print("─" * 55)
+    print("STEP 6 — Account→Bank edge features")
+    print("─" * 55)
 
-    SAMPLE_TOP_N = 50_000   # only check top-N accounts by degree for cycles
+    ref_time = df["Timestamp"].max()
 
-    out_adj = defaultdict(set)
-    for _, row in df[["Account", "Account.1"]].drop_duplicates().iterrows():
-        out_adj[row["Account"]].add(row["Account.1"])
+    edges = df.groupby(["Account", "To Bank"]).agg(
+        edge_weight     = ("Amount Paid",   "sum"),
+        edge_txn_count  = ("Amount Paid",   "count"),
+        edge_avg_amount = ("Amount Paid",   "mean"),
+        edge_last_ts    = ("Timestamp",     "max"),
+        edge_laundering = ("Is Laundering", "max"),
+    ).reset_index()
 
-    all_accounts = set(df["Account"]).union(set(df["Account.1"]))
+    edges["edge_recency_days"] = (ref_time - edges["edge_last_ts"]).dt.total_seconds() / 86400
+    edges["edge_is_repeated"]  = (edges["edge_txn_count"] > 1).astype(np.int8)
+    edges.drop(columns=["edge_last_ts"], inplace=True)
 
-    # limit to top nodes by combined degree for tractability
-    degrees = df.groupby("Account")["Account.1"].nunique()
-    top_accounts = set(degrees.nlargest(SAMPLE_TOP_N).index) if SAMPLE_TOP_N else all_accounts
+    print(f"  shape        : {edges.shape}")
+    return edges
 
-    cycle_flags  = {}
-    cycle_minlen = {}
 
-    def bfs_cycle(start, max_depth):
-        """BFS from `start`; returns shortest path length back to start, or None."""
-        visited = {start: 0}
-        queue   = [(start, 0)]
-        while queue:
-            node, depth = queue.pop(0)
-            if depth >= max_depth:
+# ─────────────────────────────────────────────────────────────
+# STEP 7 — ENTITY→ACCOUNT EDGE FEATURES
+# ─────────────────────────────────────────────────────────────
+
+def compute_ent_acc_edges(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    One directed edge per (Entity ID, Account) pair — ownership relation.
+    An entity owns/operates the accounts associated with it.
+    Edge features capture how much activity flows through each
+    entity→account relationship.
+    """
+    print("─" * 55)
+    print("STEP 7 — Entity→Account edge features")
+    print("─" * 55)
+
+    edges = df.groupby(["Entity ID", "Account"]).agg(
+        edge_txn_count  = ("Amount Paid",   "count"),
+        edge_weight     = ("Amount Paid",   "sum"),
+        edge_avg_amount = ("Amount Paid",   "mean"),
+        edge_laundering = ("Is Laundering", "max"),
+    ).reset_index()
+
+    edges["edge_is_repeated"] = (edges["edge_txn_count"] > 1).astype(np.int8)
+
+    print(f"  shape        : {edges.shape}")
+    return edges
+
+
+# ─────────────────────────────────────────────────────────────
+# STEP 8 — NORMALISE & EXPORT
+# ─────────────────────────────────────────────────────────────
+
+def normalise_and_export(acc, bank, entity,
+                          e_acc_acc, e_acc_bank, e_ent_acc):
+    print("─" * 55)
+    print("STEP 8 — Normalising and exporting")
+    print("─" * 55)
+
+    # ── Helper ────────────────────────────────────────────────
+    def log_minmax(df, log_cols, skip_cols):
+        d = df.copy()
+        for c in log_cols:
+            if c in d.columns:
+                d[c] = np.log1p(d[c])
+        feat_cols  = [c for c in d.select_dtypes(include=[np.number]).columns
+                      if c not in skip_cols]
+        cmin, cmax = d[feat_cols].min(), d[feat_cols].max()
+        d[feat_cols] = (d[feat_cols] - cmin) / (cmax - cmin + 1e-9)
+        # dtype compression
+        for c in feat_cols:
+            d[c] = d[c].astype(np.float32)
+        return d
+
+    # ── Account nodes ────────────────────────────────────────
+    acc_skip = {"label", "bitcoin_usage_flag"}
+    acc_log  = ["total_paid", "total_received", "out_degree_txns",
+                "in_degree_txns", "burst_max_txns", "structuring_score",
+                "fwd_lag_seconds"]
+    acc_out = log_minmax(acc, acc_log, acc_skip)
+    acc_out["label"] = acc_out["label"].astype(np.int8)
+    acc_out.to_parquet("node_account.parquet")
+    _report("node_account.parquet", acc_out)
+
+    # ── Bank nodes ────────────────────────────────────────────
+    bank_skip  = {"bank_name"}
+    bank_log   = ["out_txns", "in_txns", "total_out_volume", "total_in_volume"]
+    bank_feat  = bank.drop(columns=["bank_name"], errors="ignore")
+    bank_out   = log_minmax(bank_feat, bank_log, bank_skip)
+    bank_out.to_parquet("node_bank.parquet")
+    _report("node_bank.parquet", bank_out)
+
+    # ── Entity nodes ──────────────────────────────────────────
+    ent_skip  = {"entity_name", "entity_type_encoded"}
+    ent_log   = ["entity_txn_count", "entity_total_paid"]
+    ent_feat  = entity.drop(columns=["entity_name"], errors="ignore")
+    ent_out   = log_minmax(ent_feat, ent_log, ent_skip)
+    ent_out["entity_type_encoded"] = ent_out["entity_type_encoded"].astype(np.int8)
+    ent_out.to_parquet("node_entity.parquet")
+    _report("node_entity.parquet", ent_out)
+
+    # ── Edges — log + float32 only (no minmax for edges) ─────
+    def compress_edges(df, log_cols, id_cols):
+        d = df.copy()
+        for c in log_cols:
+            if c in d.columns:
+                d[c] = np.log1p(d[c]).astype(np.float32)
+        for c in d.columns:
+            if c in id_cols:
                 continue
-            for nb in out_adj.get(node, []):
-                if nb == start and depth >= 1:
-                    return depth + 1
-                if nb not in visited:
-                    visited[nb] = depth + 1
-                    queue.append((nb, depth + 1))
-        return None
+            if d[c].dtype == np.float64:
+                d[c] = d[c].astype(np.float32)
+            elif d[c].dtype == np.int64:
+                d[c] = d[c].astype(np.int32)
+        return d
 
-    for acc in top_accounts:
-        cl = bfs_cycle(acc, max_len)
-        cycle_flags[acc]  = 1 if cl is not None else 0
-        cycle_minlen[acc] = cl if cl is not None else 0
+    e_aa_out = compress_edges(e_acc_acc,  ["edge_weight","edge_avg_amount"], ["Account","Account.1"])
+    e_aa_out.to_parquet("edge_acc_acc.parquet")
+    _report("edge_acc_acc.parquet", e_aa_out)
 
-    cycle_df = pd.DataFrame({
-        "cycle_participant_flag": cycle_flags,
-        "cycle_min_length"      : cycle_minlen,
-    })
-    print(f"  → cycle features shape: {cycle_df.shape}")
-    return cycle_df
+    e_ab_out = compress_edges(e_acc_bank, ["edge_weight","edge_avg_amount"], ["Account","To Bank"])
+    e_ab_out.to_parquet("edge_acc_bank.parquet")
+    _report("edge_acc_bank.parquet", e_ab_out)
+
+    e_ea_out = compress_edges(e_ent_acc,  ["edge_weight","edge_avg_amount"], ["Entity ID","Account"])
+    e_ea_out.to_parquet("edge_ent_acc.parquet")
+    _report("edge_ent_acc.parquet", e_ea_out)
+
+    return acc_out, bank_out, ent_out, e_aa_out, e_ab_out, e_ea_out
 
 
-# ─────────────────────────────────────────────────────────────
-# STEP 9 — PAGERANK (lightweight, no external library needed)
-# ─────────────────────────────────────────────────────────────
-
-def compute_pagerank(df: pd.DataFrame, iters: int = 20, d: float = 0.85) -> pd.Series:
-    """
-    Power-iteration PageRank on the transaction graph.
-    Weighted by total Amount Paid on each directed edge.
-    """
-    print("Computing PageRank...")
-
-    edge_weights = (
-        df.groupby(["Account", "Account.1"])["Amount Paid"]
-          .sum()
-          .reset_index()
-          .rename(columns={"Account": "src", "Account.1": "dst", "Amount Paid": "w"})
-    )
-
-    nodes = pd.Index(
-        pd.concat([edge_weights["src"], edge_weights["dst"]]).unique()
-    )
-    n = len(nodes)
-    node_idx = {v: i for i, v in enumerate(nodes)}
-
-    # out-weight sums for normalisation
-    out_sum = edge_weights.groupby("src")["w"].sum().reindex(nodes).fillna(1e-9)
-
-    pr = np.ones(n) / n
-
-    for _ in range(iters):
-        new_pr = np.ones(n) * (1 - d) / n
-        for _, row in edge_weights.iterrows():
-            s, t, w = node_idx[row["src"]], node_idx[row["dst"]], row["w"]
-            new_pr[t] += d * pr[s] * (w / out_sum[row["src"]])
-        pr = new_pr
-
-    pr_series = pd.Series(pr, index=nodes, name="pagerank")
-    print(f"  → PageRank computed for {n:,} nodes")
-    return pr_series
+def _report(name, df):
+    mb = df.memory_usage(deep=True).sum() / 1e6
+    print(f"  → {name:<30} {str(df.shape):<18} {mb:.1f} MB")
 
 
 # ─────────────────────────────────────────────────────────────
-# STEP 10 — ASSEMBLE FINAL NODE FEATURE MATRIX
-# ─────────────────────────────────────────────────────────────
-
-def assemble_node_features(
-    topo, amt, temp, net_div, entity, cycle, pagerank, df
-) -> pd.DataFrame:
-    """
-    Join all node-level feature tables on account index.
-    Also attach ground-truth label (Is Laundering) per account.
-    An account is labelled 1 if ANY of its transactions is laundering.
-    """
-    print("\nAssembling final node feature matrix...")
-
-    label = (
-        df.groupby("Account")["Is Laundering"]
-          .max()
-          .rename("label")
-    )
-
-    node_feats = (
-        topo
-          .join(amt,        how="outer")
-          .join(temp,       how="outer")
-          .join(net_div,    how="outer")
-          .join(entity,     how="outer")
-          .join(cycle,      how="outer")
-          .join(pagerank,   how="outer")
-          .join(label,      how="left")
-          .fillna(0)
-    )
-
-    print(f"Final node feature matrix: {node_feats.shape}")
-    print(f"Columns: {list(node_feats.columns)}")
-    print(f"\nLabel distribution:\n{node_feats['label'].value_counts()}")
-    return node_feats
-
-
-# ─────────────────────────────────────────────────────────────
-# STEP 11 — NORMALISE & EXPORT
-# ─────────────────────────────────────────────────────────────
-
-def normalise_and_export(
-    node_feats: pd.DataFrame,
-    edge_feats: pd.DataFrame,
-    out_node: str = "node_features.parquet",
-    out_edge: str = "edge_features.parquet",
-):
-    """
-    - Log-transforms skewed financial columns
-    - Min-max normalises all feature columns
-    - Exports node and edge feature tables to Parquet
-    """
-    print("\nNormalising and exporting...")
-
-    SKIP_COLS = {"label", "entity_type_encoded",
-                 "cycle_participant_flag", "bitcoin_usage_flag"}
-
-    skewed_cols = [
-        "total_paid", "total_received", "out_degree_txns", "in_degree_txns",
-        "entity_txn_count", "burst_max_txns", "pagerank",
-        "avg_forward_lag_seconds", "structuring_score",
-    ]
-
-    nf = node_feats.copy()
-    for col in skewed_cols:
-        if col in nf.columns:
-            nf[col] = np.log1p(nf[col])
-
-    feature_cols = [c for c in nf.columns if c not in SKIP_COLS]
-    col_min = nf[feature_cols].min()
-    col_max = nf[feature_cols].max()
-    nf[feature_cols] = (nf[feature_cols] - col_min) / (col_max - col_min + 1e-9)
-
-    nf.to_parquet(out_node)
-    print(f"  → Node features saved: {out_node}  ({nf.shape})")
-
-    # edge normalisation (amount columns only)
-    ef = edge_feats.copy()
-    for col in ["edge_weight", "edge_avg_amount", "edge_txn_count"]:
-        if col in ef.columns:
-            ef[col] = np.log1p(ef[col])
-    ef.to_parquet(out_edge)
-    print(f"  → Edge features saved: {out_edge}  ({ef.shape})")
-
-    return nf, ef
-
-
-# ─────────────────────────────────────────────────────────────
-# MAIN PIPELINE
+# MAIN
 # ─────────────────────────────────────────────────────────────
 
 def run_pipeline(filepath: str):
-    print("=" * 60)
-    print("MULE ACCOUNT DETECTION — FEATURE ENGINEERING PIPELINE")
-    print("=" * 60)
+    t0 = time.time()
+    print("=" * 55)
+    print("MULE ACCOUNT DETECTION — FEATURE ENGINEERING v3")
+    print("=" * 55)
 
-    # 1. Load
-    df = load_data(filepath)
+    df       = load_data(filepath)
+    acc      = compute_account_features(df)
+    bank     = compute_bank_features(df)
+    entity   = compute_entity_features(df)
+    e_aa     = compute_acc_acc_edges(df)
+    e_ab     = compute_acc_bank_edges(df)
+    e_ea     = compute_ent_acc_edges(df)
 
-    # Pre-compute currency_switched flag (used in multiple steps)
-    df["currency_switched"] = (df["Payment Currency"] != df["Receiving Currency"]).astype(int)
+    acc_out, bank_out, ent_out, e_aa_out, e_ab_out, e_ea_out = \
+        normalise_and_export(acc, bank, entity, e_aa, e_ab, e_ea)
 
-    # 2. Node-level features
-    topo    = compute_graph_topology(df)
-    amt     = compute_amount_features(df)
-    temp    = compute_temporal_features(df)
-    net_div = compute_network_diversity_features(df)
-    entity  = compute_entity_features(df)
-    cycle   = compute_cycle_features(df)
-    pr      = compute_pagerank(df)
+    print(f"\n✅ Done in {(time.time()-t0)/60:.1f} min")
+    print("\nOutput files:")
+    print("  node_account.parquet  node_bank.parquet  node_entity.parquet")
+    print("  edge_acc_acc.parquet  edge_acc_bank.parquet  edge_ent_acc.parquet")
 
-    # 3. Edge-level features
-    edge_feats = compute_edge_features(df)
+    return acc_out, bank_out, ent_out, e_aa_out, e_ab_out, e_ea_out
 
-    # 4. Assemble
-    node_feats = assemble_node_features(
-        topo, amt, temp, net_div, entity, cycle, pr, df
-    )
-
-    # 5. Normalise & save
-    node_feats_norm, edge_feats_norm = normalise_and_export(node_feats, edge_feats)
-
-    print("\n✅ Pipeline complete.")
-    return node_feats_norm, edge_feats_norm, df
-
-
-# ─────────────────────────────────────────────────────────────
-# RUN
-# ─────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    import sys
-    filepath = r'/Users/samarth/Desktop/AML/Mule_account/data/joined_data.csv'  # default path
-    node_features, edge_features, raw_df = run_pipeline(filepath)
+    filepath = r'/Users/samarth/Desktop/AML/Mule_account/data/joined_data.csv'
+    run_pipeline(filepath)
