@@ -1,7 +1,19 @@
-# Backend
+# Large data files - exceed GitHub's 100MB limit
+data/HI-Medium_Trans.csv
+data/LI-Large_Trans.csv
+data/joined_data.csv
+
+# Backend / Python
 __pycache__/
 *.py[cod]
 *$py.class
+*.pyo
+*.pyd
+.Python
+*.pt
+*.parquet
+
+# Virtual environment
 .env
 venv/
 .venv/
@@ -17,6 +29,19 @@ dist-ssr/
 .npm
 .eslintcache
 
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
 # OS
 .DS_Store
 Thumbs.db
+
+# CSV files
+*.csv
+!data/HI-Medium_Patterns.txt
+!dummy_transactions.csv
+!backend/rgcn_best_metrics.csv
