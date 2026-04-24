@@ -1,0 +1,22 @@
+# Backend
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+venv/
+.venv/
+env/
+env.bak/
+venv.bak/
+
+# Frontend
+node_modules/
+dist/
+dist-ssr/
+*.local
+.npm
+.eslintcache
+
+# OS
+.DS_Store
+Thumbs.db

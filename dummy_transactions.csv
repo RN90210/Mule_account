@@ -1,0 +1,4 @@
+transaction_id,amount,sender,receiver
+1,100,ACC1,ACC2
+2,200,ACC2,ACC3
+3,50,ACC1,ACC3
